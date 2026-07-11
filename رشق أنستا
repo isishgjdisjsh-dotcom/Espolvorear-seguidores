@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+import os
+import re
+import threading
+import logging
+import requests
+import telebot
+from telebot import types
+
+# Logging (do not log secrets)
+logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
+
+# Load secrets from environment (set these in your deployment / .env, not in code)
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+API_KEY_OR_ID = os.getenv("SMM_API_KEY")     # e.g., set SMM_API_KEY in environment
+SMM_API_URL = os.getenv("SMM_API_URL", "https://v1.smm-api-gateway.com/api/v2")
+DEFAULT_SERVICE_ID = os.getenv("DEFAULT_SERVICE_ID", "1024")
+
+if not BOT_TOKEN or not API_KEY_OR_ID:
+    logging.error("Missing BOT_TOKEN or SMM_API_KEY environment variables. Exiting.")
+    raise SystemExit("Missing required environment variables.")
+
+bot = telebot.TeleBot(BOT_TOKEN)
+
+# In-memory session store with a lock for thread safety
+user_sessions = {}
+sessions_lock = threading.Lock()
+
+# Instagram username validation: letters, numbers, dot, underscore; up to 30 chars
+INSTA_RE = re.compile(r'^[A-Za-z0-9._]{1,30}$')
+
+@bot.message_handler(commands=['start', 'help'])
+def welcome_start(message):
+    chat_id = message.chat.id
+    welcome_text = (
+        "👋 <b>أهلاً بك في بوت رشق المتابعين</b>\n\n"
+        "✨ أرسل يوزر حسابك على إنستقرام الآن (بدون @).\n\n"
+        "ملاحظة: تأكد أن الحساب متاح للعرض العام."
+    )
+    bot.send_message(chat_id, welcome_text, parse_mode="HTML")
+
+@bot.message_handler(func=lambda message: True)
+def process_insta_username(message):
+    chat_id = message.chat.id
+    text = (message.text or "").strip()
+    username_input = text.replace('@', '')
+
+    if not INSTA_RE.match(username_input):
+        bot.send_message(chat_id, "❌ اسم المستخدم غير صالح. استخدم أحرفًا وأرقامًا ونقطة أو underscore، بحد أقصى 30 حرفًا.")
+        return
+
+    with sessions_lock:
+        user_sessions[chat_id] = {'username': username_input}
+
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    btn_10k = types.InlineKeyboardButton("🚀 10,000 متابع", callback_data="amount_10000")
+    btn_20k = types.InlineKeyboardButton("🔥 20,000 متابع", callback_data="amount_20000")
+    btn_50k = types.InlineKeyboardButton("⚡ 50,000 متابع", callback_data="amount_50000")
+    btn_100k = types.InlineKeyboardButton("👑 100,000 متابع", callback_data="amount_100000")
+    markup.add(btn_10k, btn_20k, btn_50k, btn_100k)
+
+    success_text = f"✅ <code>{username_input}</code> محفوظ.\n\nاختر الكمية المطلوبة:"
+    bot.send_message(chat_id, success_text, reply_markup=markup, parse_mode="HTML")
+
+@bot.callback_query_handler(func=lambda call: call.data and call.data.startswith('amount_'))
+def handle_rshq_order(call):
+    chat_id = call.message.chat.id
+    # Acknowledge callback to remove spinner on client
+    try:
+        bot.answer_callback_query(call.id)
+    except Exception:
+        pass
+
+    with sessions_lock:
+        session = user_sessions.get(chat_id)
+
+    if not session:
+        bot.send_message(chat_id, "❌ انتهت الجلسة، يرجى إرسال /start للبدء من جديد.")
+        return
+
+    requested_quantity = call.data.split('_', 1)[1]
+    try:
+        qty_int = int(requested_quantity)
+    except ValueError:
+        bot.send_message(chat_id, "❌ كمية غير صحيحة.")
+        return
+
+    username = session['username']
+    target_link = f"https://instagram.com/{username}"
+
+    # Let user know we are processing their request
+    try:
+        bot.edit_message_text(
+            chat_id=chat_id,
+            message_id=call.message.message_id,
+            text="⏳ جاري إرسال الطلب إلى السيرفر، يرجى الانتظار...",
+            parse_mode="HTML"
+        )
+    except Exception:
+        # ignore edit failures (message may be edited already)
+        pass
+
+    payload = {
+        'key': API_KEY_OR_ID,
+        'action': 'add',
+        'service': DEFAULT_SERVICE_ID,
+        'link': target_link,
+        'quantity': qty_int
+    }
+
+    try:
+        resp = requests.post(SMM_API_URL, data=payload, timeout=15)
+        # Prefer checking HTTP status first
+        if resp.status_code != 200:
+            logging.warning("SMM API returned status %s", resp.status_code)
+            bot.send_message(chat_id, f"❌ فشل الاتصال بالسيرفر (HTTP {resp.status_code}). الرجاء المحاولة لاحقًا.")
+        else:
+            try:
+                result_data = resp.json()
+            except ValueError:
+                result_data = {}
+
+            # check for success in response body or fallback to HTTP 200
+            if ('order' in result_data) or resp.ok:
+                success_msg = (
+                    f"🎉 <b>تم إرسال الطلب بنجاح!</b>\n\n"
+                    f"👤 الحساب: <code>{username}</code>\n"
+                    f"📦 الكمية: <b>{qty_int:,}</b> متابع\n\n"
+                    "⚡ سيتم تنفيذ الطلب وفق سياسات المزود."
+                )
+                bot.send_message(chat_id, success_msg, parse_mode="HTML")
+            else:
+                error_reason = result_data.get('error', 'خطأ غير معروف من السيرفر.')
+                bot.send_message(chat_id, f"❌ فشل السيرفر في تنفيذ الطلب.\nالسبب: {error_reason}")
+    except requests.RequestException as e:
+        logging.exception("Request to SMM API failed")
+        bot.send_message(chat_id, "❌ خطأ في الاتصال بالسيرفر. الرجاء المحاولة لاحقًا.")
+    finally:
+        with sessions_lock:
+            user_sessions.pop(chat_id, None)
+
+if __name__ == '__main__':
+    logging.info("Bot started and polling...")
+    bot.infinity_polling()
